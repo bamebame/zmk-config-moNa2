@@ -38,6 +38,16 @@ properties:
       0 never discards, which lets small drifts add up until the threshold is
       eventually crossed. Only meaningful with activation-threshold set.
 
+  hold-positions:
+    type: array
+    required: false
+    default: []
+    description: |
+      Array of key positions that suspend the layer's deactivation timeout
+      while held, resuming the normal timeout on release. These positions are
+      implicitly excluded (pressing one never deactivates the layer) and never
+      activate the layer, since the base layer has its own binding there.
+
   excluded-positions:
     type: array
     required: false

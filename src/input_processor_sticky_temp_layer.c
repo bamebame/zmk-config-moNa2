@@ -17,6 +17,12 @@
  * そのためボールを止めてレイヤー上のキーを操作し続けても、最後の
  * ポインタ入力からタイムアウト時間でレイヤーが落ちていた。
  *
+ * さらに hold-positions を足してある。ここに挙げた位置のキーを押している間は
+ * 無効化タイマーを止め、離したら通常のタイムアウトで再開する。
+ * ZMK のレイヤー状態は参照カウントを持たずビットを直接書き換えるだけなので、
+ * &mo や &tog では「押している間だけ維持」を作れない (タイマーが発火した
+ * 瞬間にビットがクリアされる)。そのためプロセッサ側で持つ必要がある。
+ *
  * 追加点は state に timeout_ms を保持することと、
  * handle_position_state_changed() の excluded 判定で k_work_reschedule
  * を呼ぶこと。それ以外は元のままなので、require-prior-idle-ms と
@@ -51,6 +57,9 @@ struct temp_layer_config {
     int32_t accumulation_timeout_ms;
     const uint16_t *excluded_positions;
     size_t num_positions;
+    /* 押している間だけ無効化タイマーを止めるキー位置。暗黙的に excluded 扱い。 */
+    const uint16_t *hold_positions;
+    size_t num_hold_positions;
 };
 
 struct temp_layer_state {
@@ -62,6 +71,8 @@ struct temp_layer_state {
     /* activation_threshold 用。発動したら 0 に戻す。 */
     int32_t accumulated_distance;
     int64_t last_movement_timestamp;
+    /* 維持キーを今いくつ押しているか。0 より大きい間はタイマーを動かさない。 */
+    uint8_t hold_count;
 };
 
 struct temp_layer_data {
@@ -81,6 +92,21 @@ static bool position_is_excluded(const struct temp_layer_config *config, uint32_
 
     const uint16_t *end = config->excluded_positions + config->num_positions;
     for (const uint16_t *pos = config->excluded_positions; pos < end; pos++) {
+        if (*pos == position) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static bool position_is_hold(const struct temp_layer_config *config, uint32_t position) {
+    if (!config->hold_positions || !config->num_hold_positions) {
+        return false;
+    }
+
+    const uint16_t *end = config->hold_positions + config->num_hold_positions;
+    for (const uint16_t *pos = config->hold_positions; pos < end; pos++) {
         if (*pos == position) {
             return true;
         }
@@ -228,6 +254,40 @@ static int handle_position_state_changed(const struct device *dev, const zmk_eve
 
     const struct temp_layer_config *cfg = dev->config;
 
+    /* 維持キー (hold-positions)
+     *
+     * 押している間は無効化タイマーを止め、離したら通常のタイムアウトで再開する。
+     * このキーではレイヤーを有効化しない。ベース層には別のキーが載っているので、
+     * ここで有効化すると通常の打鍵でマウス層に入ってしまう。
+     *
+     * レイヤーが落ちていても押下数は数える。物理的な押下状態を追っておくと、
+     * 「維持キーを押したまま通常キーで一度抜け、またボールを動かした」ときに
+     * そのまま維持が効く。 */
+    if (position_is_hold(cfg, ev->position)) {
+        if (ev->state) {
+            data->state.hold_count++;
+            if (data->state.is_active) {
+                LOG_DBG("Hold key pressed, suspending layer %d timeout",
+                        data->state.toggle_layer);
+                k_work_cancel_delayable(&layer_disable_works[data->state.toggle_layer]);
+            }
+        } else {
+            if (data->state.hold_count > 0) {
+                data->state.hold_count--;
+            }
+            if (data->state.hold_count == 0 && data->state.is_active &&
+                data->state.timeout_ms > 0) {
+                LOG_DBG("Hold key released, resuming layer %d timeout",
+                        data->state.toggle_layer);
+                k_work_reschedule(&layer_disable_works[data->state.toggle_layer],
+                                  K_MSEC(data->state.timeout_ms));
+            }
+        }
+
+        k_mutex_unlock(&data->lock);
+        return ZMK_EV_EVENT_BUBBLE;
+    }
+
     /* 解除は押下のみで判定する (離上で解除すると、レイヤーを抜ける契機に
      * なったキー自身の離上を取りこぼす)。延長は押下・離上の両方で行う。 */
     if (!ev->state && !position_is_excluded(cfg, ev->position)) {
@@ -240,7 +300,7 @@ static int handle_position_state_changed(const struct device *dev, const zmk_eve
             LOG_DBG("Position not excluded, deactivating layer");
             update_layer_state(&data->state, false);
         } else if (data->state.timeout_ms > 0) {
-            /* このレイヤーに割り当てられたキーなので解除せず、
+            /* このレイヤーに登録されたキーなので解除せず、
              * 無効化タイマーを再セットして寿命を延ばす。 */
             LOG_DBG("Position excluded, extending layer timeout");
             k_work_reschedule(&layer_disable_works[data->state.toggle_layer],
@@ -349,7 +409,10 @@ static int temp_layer_handle_event(const struct device *dev, struct input_event 
         }
     }
 
-    if (param2 > 0) {
+    /* 維持キーを押している間は再セットしない。
+     * ここは入力イベントごとに呼ばれるため、素朴に再セットすると
+     * 維持中にボールを動かした瞬間にタイマーが復活してしまう。 */
+    if (param2 > 0 && data->state.hold_count == 0) {
         k_work_reschedule(&layer_disable_works[param1], K_MSEC(param2));
     }
 
@@ -375,7 +438,8 @@ static const struct zmk_input_processor_driver_api temp_layer_driver_api = {
 };
 
 /* Event Listeners Conditions */
-#define NEEDS_POSITION_HANDLERS(n, ...) DT_INST_PROP_HAS_IDX(n, excluded_positions, 0)
+#define NEEDS_POSITION_HANDLERS(n, ...)                                                            \
+    (DT_INST_PROP_HAS_IDX(n, excluded_positions, 0) || DT_INST_PROP_HAS_IDX(n, hold_positions, 0))
 #define NEEDS_KEYCODE_HANDLERS(n, ...) (DT_INST_PROP_OR(n, require_prior_idle_ms, 0) > 0)
 
 /* Event Handlers Registration */
@@ -395,12 +459,15 @@ ZMK_SUBSCRIPTION(processor_sticky_temp_layer, zmk_keycode_state_changed);
 #define TEMP_LAYER_INST(n)                                                                         \
     static struct temp_layer_data processor_sticky_temp_layer_data_##n = {};                              \
     static const uint16_t excluded_positions_##n[] = DT_INST_PROP(n, excluded_positions);          \
+    static const uint16_t hold_positions_##n[] = DT_INST_PROP(n, hold_positions);                  \
     static const struct temp_layer_config processor_sticky_temp_layer_config_##n = {                      \
         .require_prior_idle_ms = DT_INST_PROP_OR(n, require_prior_idle_ms, 0),                     \
         .activation_threshold = DT_INST_PROP_OR(n, activation_threshold, 0),                       \
         .accumulation_timeout_ms = DT_INST_PROP_OR(n, accumulation_timeout_ms, 0),                 \
         .excluded_positions = excluded_positions_##n,                                              \
         .num_positions = DT_INST_PROP_LEN(n, excluded_positions),                                  \
+        .hold_positions = hold_positions_##n,                                                      \
+        .num_hold_positions = DT_INST_PROP_LEN(n, hold_positions),                                 \
     };                                                                                             \
     DEVICE_DT_INST_DEFINE(n, temp_layer_init, NULL, &processor_sticky_temp_layer_data_##n,                \
                           &processor_sticky_temp_layer_config_##n, POST_KERNEL,                           \
