@@ -23,9 +23,10 @@
  * &mo や &tog では「押している間だけ維持」を作れない (タイマーが発火した
  * 瞬間にビットがクリアされる)。そのためプロセッサ側で持つ必要がある。
  *
- * 追加点は state に timeout_ms を保持することと、
- * handle_position_state_changed() の excluded 判定で k_work_reschedule
- * を呼ぶこと。それ以外は元のままなので、require-prior-idle-ms と
+ * 追加点は state に timeout_ms と hold_count を保持すること、
+ * handle_position_state_changed() で excluded 位置の延長と維持キーの処理を
+ * 行うこと、そして無効化タイマーの再セットを rearm_disable_timer() に
+ * 集約すること。それ以外は元のままなので、require-prior-idle-ms と
  * excluded-positions の意味は変わらない。
  */
 
@@ -171,6 +172,20 @@ static bool accumulated_movement_reached(const struct temp_layer_config *cfg,
     return true;
 }
 
+/* 無効化タイマーの再セット。
+ *
+ * 維持キーを押している間は何もしない。再セットの呼び出し元が3箇所 (入力
+ * イベント / excluded キーの延長 / 維持キーの離上) あり、どこか1つでも
+ * hold_count の判定を忘れると「維持キーを押しているのに層が落ちる」ため、
+ * 判定をこの関数に集約している。 */
+static void rearm_disable_timer(struct temp_layer_state *state) {
+    if (state->hold_count > 0 || state->timeout_ms == 0) {
+        return;
+    }
+
+    k_work_reschedule(&layer_disable_works[state->toggle_layer], K_MSEC(state->timeout_ms));
+}
+
 struct layer_state_action {
     uint8_t layer;
     bool activate;
@@ -275,12 +290,10 @@ static int handle_position_state_changed(const struct device *dev, const zmk_eve
             if (data->state.hold_count > 0) {
                 data->state.hold_count--;
             }
-            if (data->state.hold_count == 0 && data->state.is_active &&
-                data->state.timeout_ms > 0) {
+            if (data->state.hold_count == 0 && data->state.is_active) {
                 LOG_DBG("Hold key released, resuming layer %d timeout",
                         data->state.toggle_layer);
-                k_work_reschedule(&layer_disable_works[data->state.toggle_layer],
-                                  K_MSEC(data->state.timeout_ms));
+                rearm_disable_timer(&data->state);
             }
         }
 
@@ -299,12 +312,12 @@ static int handle_position_state_changed(const struct device *dev, const zmk_eve
         if (!position_is_excluded(cfg, ev->position)) {
             LOG_DBG("Position not excluded, deactivating layer");
             update_layer_state(&data->state, false);
-        } else if (data->state.timeout_ms > 0) {
+        } else {
             /* このレイヤーに登録されたキーなので解除せず、
-             * 無効化タイマーを再セットして寿命を延ばす。 */
+             * 無効化タイマーを再セットして寿命を延ばす。
+             * 維持キーを押している間は rearm_disable_timer が何もしない。 */
             LOG_DBG("Position excluded, extending layer timeout");
-            k_work_reschedule(&layer_disable_works[data->state.toggle_layer],
-                              K_MSEC(data->state.timeout_ms));
+            rearm_disable_timer(&data->state);
         }
     }
 
@@ -409,12 +422,10 @@ static int temp_layer_handle_event(const struct device *dev, struct input_event 
         }
     }
 
-    /* 維持キーを押している間は再セットしない。
-     * ここは入力イベントごとに呼ばれるため、素朴に再セットすると
-     * 維持中にボールを動かした瞬間にタイマーが復活してしまう。 */
-    if (param2 > 0 && data->state.hold_count == 0) {
-        k_work_reschedule(&layer_disable_works[param1], K_MSEC(param2));
-    }
+    /* ここは入力イベントごとに呼ばれる。維持キーを押している間は
+     * rearm_disable_timer が何もしないので、維持中にボールを動かしても
+     * タイマーは復活しない。 */
+    rearm_disable_timer(&data->state);
 
     k_mutex_unlock(&data->lock);
 
