@@ -280,13 +280,24 @@
         };
 
         // L4: BALL (マウスボタン / スクロール起動) — ボール移動で自動的に入る
+        //
+        // マウスで使う右手クラスタ以外はすべて &trans にしてある (右親指の
+        // 位置39 = td3 NUM / 位置40 = td1 LALT を含む)。これらのキーは
+        // excluded-positions に入っていないので押すと BALL 層を抜け、同時に通常
+        // レイヤーのキーとして入力される。&none だと押下そのものが何も起こさず、
+        // ボール操作の直後の 1 打目が消えていた (キーの割り当てはキーマップ側が
+        // 先に解決するため)。
+        //
+        // 例外は row1 の最右 (位置20 / 右小指ホーム) で、ここだけ &none のまま。
+        // 入力プロセッサの hold-positions に登録してあり「押している間 BALL 層を
+        // 維持する」キーとして働く。キーコードを送らせたくないので &none にする。
         ball_layer {
             display-name = "BALL";
             bindings = <
-&none              &none              &none              &none              &none        &kp LC(W)          &mkp MCLK          &mkp MB4           &mkp MB5           &none
-&none              &none              &trans             &trans             &trans        &trans             &kp LEFT           &mkp LCLK          &mkp RCLK          &kp RIGHT          &none
-&none              &none              &none              &none              &none              &trans        &trans             &mo SCROLL         &msc SCRL_DOWN     &msc SCRL_UP       &kp LCTRL          &none
-&none              &trans             &none              &trans             &trans             &trans        &none              &none              &none
+&trans             &trans             &trans             &trans             &trans        &kp LC(W)          &mkp MCLK          &mkp MB4           &mkp MB5           &trans
+&trans             &trans             &trans             &trans             &trans        &trans             &kp LEFT           &mkp LCLK          &mkp RCLK          &kp RIGHT          &none
+&trans             &trans             &trans             &trans             &trans             &trans        &trans             &mo SCROLL         &msc SCRL_DOWN     &msc SCRL_UP       &kp LCTRL          &trans
+&trans             &trans             &trans             &trans             &trans             &trans        &trans             &trans             &trans
             >;
 
             sensor-bindings = <&scroll_up_down>;

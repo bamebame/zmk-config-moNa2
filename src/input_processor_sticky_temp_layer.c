@@ -23,6 +23,11 @@
  * &mo や &tog では「押している間だけ維持」を作れない (タイマーが発火した
  * 瞬間にビットがクリアされる)。そのためプロセッサ側で持つ必要がある。
  *
+ * さらに require-prior-idle-ms の判定から修飾キーを除いてある。Ctrl や Shift を
+ * 押したままボールを動かして層に入り、クリックする操作 (Ctrl+クリックなど) が、
+ * 修飾キーを押した直後でもできるようにするため。修飾キー以外のキーは今までどおり
+ * 抑制窓を作り直すので、タイピング中の誤爆防止は効いたままになる。
+ *
  * 追加点は state に timeout_ms と hold_count を保持すること、
  * handle_position_state_changed() で excluded 位置の延長と維持キーの処理を
  * 行うこと、そして無効化タイマーの再セットを rearm_disable_timer() に
@@ -37,6 +42,8 @@
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
 #include <zephyr/dt-bindings/input/input-event-codes.h>
+#include <dt-bindings/zmk/hid_usage.h>
+#include <dt-bindings/zmk/hid_usage_pages.h>
 #include <drivers/input_processor.h>
 #include <zephyr/logging/log.h>
 #include <zmk/keymap.h>
@@ -114,6 +121,15 @@ static bool position_is_hold(const struct temp_layer_config *config, uint32_t po
     }
 
     return false;
+}
+
+/* 修飾キー (左右の Ctrl/Shift/Alt/GUI) の判定。
+ *
+ * HID のキーボードページでは 0xE0..0xE7 が修飾キーに割り当てられている。 */
+static bool keycode_is_modifier(const struct zmk_keycode_state_changed *ev) {
+    return ev->usage_page == HID_USAGE_KEY &&
+           ev->keycode >= HID_USAGE_KEY_KEYBOARD_LEFTCONTROL &&
+           ev->keycode <= HID_USAGE_KEY_KEYBOARD_RIGHT_GUI;
 }
 
 /* Timing Check */
@@ -329,6 +345,20 @@ static int handle_position_state_changed(const struct device *dev, const zmk_eve
 static int handle_keycode_state_changed(const struct device *dev, const zmk_event_t *eh) {
     const struct zmk_keycode_state_changed *ev = as_zmk_keycode_state_changed(eh);
     if (!ev->state) {
+        return ZMK_EV_EVENT_BUBBLE;
+    }
+
+    /* 修飾キーは「直前の打鍵」として数えない。
+     *
+     * ここで last_tapped_timestamp を更新すると、Ctrl や Shift を押してから
+     * require-prior-idle-ms の間はボールを動かしても層に入れない。修飾キーを
+     * 押したまま層に入ってクリックする操作ができなくなるため、除いている。
+     *
+     * 文字キーは除外していないので、タイピング中は各打鍵が抑制窓を作り直す。
+     * ただし「修飾キーだけを押したまま止まっている」間は抑制が切れるので、
+     * そこでボールに触れると層に入る。移動量のしきい値 (activation-threshold)
+     * が効いていないと、わずかな接触でも入る点に注意。 */
+    if (keycode_is_modifier(ev)) {
         return ZMK_EV_EVENT_BUBBLE;
     }
 
